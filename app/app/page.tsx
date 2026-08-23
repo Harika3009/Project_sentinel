@@ -2,6 +2,12 @@
 
 import { useState, useEffect, useCallback } from 'react';
 
+import {
+  checkBrowserOllama,
+  generateWithBrowserOllama,
+  OLLAMA_MODEL,
+} from '@/lib/browser-ollama';
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface Service {
   id: number;
@@ -366,9 +372,83 @@ function formatRelative(ts: string): string {
   }
 }
 
+// ─── Local demo state / chaos config ───────────────────────────────────────────
+const STORAGE_KEY = 'sentinel-demo-state-v2';
+
+const INITIAL_SERVICES: Service[] = [
+  {
+    id: 1,
+    name: 'auth-service',
+    status: 'HEALTHY',
+    port: 3001,
+    last_checked: new Date().toISOString(),
+    error_count: 0,
+    last_error: null,
+  },
+  {
+    id: 2,
+    name: 'payment-service',
+    status: 'HEALTHY',
+    port: 3002,
+    last_checked: new Date().toISOString(),
+    error_count: 0,
+    last_error: null,
+  },
+  {
+    id: 3,
+    name: 'notification-service',
+    status: 'HEALTHY',
+    port: 3003,
+    last_checked: new Date().toISOString(),
+    error_count: 0,
+    last_error: null,
+  },
+  {
+    id: 4,
+    name: 'user-service',
+    status: 'HEALTHY',
+    port: 3004,
+    last_checked: new Date().toISOString(),
+    error_count: 0,
+    last_error: null,
+  },
+  {
+    id: 5,
+    name: 'api-gateway',
+    status: 'HEALTHY',
+    port: 3005,
+    last_checked: new Date().toISOString(),
+    error_count: 0,
+    last_error: null,
+  },
+];
+
+const CHAOS_ERRORS = [
+  {
+    type: 'SYNTAX_ERROR',
+    message: 'Unexpected token found in service source',
+  },
+  {
+    type: 'TYPE_MISMATCH',
+    message: 'Service configuration contains an invalid type',
+  },
+  {
+    type: 'LOGIC_ERROR',
+    message: 'Service returned an unexpected logical state',
+  },
+  {
+    type: 'MISSING_DEPENDENCY',
+    message: 'Required service dependency is unavailable',
+  },
+  {
+    type: 'CORRUPT_CONFIG',
+    message: 'Service configuration is corrupted',
+  },
+];
+
 // ─── Component ────────────────────────────────────────────────────────────────
 export default function SentinelDashboard() {
-  const [services, setServices] = useState<Service[]>([]);
+  const [services, setServices] = useState<Service[]>(INITIAL_SERVICES);
   const [openIncidents, setOpenIncidents] = useState<Incident[]>([]);
   const [resolvedIncidents, setResolvedIncidents] = useState<Incident[]>([]);
   const [agentLogs, setAgentLogs] = useState<AgentLog[]>([]);
@@ -378,43 +458,94 @@ export default function SentinelDashboard() {
   const [toast, setToast] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'open' | 'resolved'>('open');
   const [pulse, setPulse] = useState(false);
+  const [ollamaOnline, setOllamaOnline] = useState(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 5000);
   };
 
-  const fetchData = useCallback(async () => {
-    try {
-      const [healthRes, incRes, logRes] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/incidents?filter=all'),
-        fetch('/api/logs'),
-      ]);
+  const saveState = (
+    nextServices: Service[],
+    nextOpen: Incident[],
+    nextResolved: Incident[],
+    nextLogs: AgentLog[]
+  ) => {
+    if (typeof window === 'undefined') return;
 
-      if (healthRes.ok) {
-        const data = await healthRes.json();
-        setServices(data.services || []);
-        setStats(data.stats || null);
-      }
-      if (incRes.ok) {
-        const data = await incRes.json();
-        const all: Incident[] = data.incidents || [];
-        setOpenIncidents(all.filter(i => i.status === 'OPEN'));
-        setResolvedIncidents(all.filter(i => i.status === 'RESOLVED'));
-      }
-      if (logRes.ok) {
-        const data = await logRes.json();
-        setAgentLogs(data.logs || []);
-      }
-    } catch {}
-  }, []);
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        services: nextServices,
+        openIncidents: nextOpen,
+        resolvedIncidents: nextResolved,
+        agentLogs: nextLogs,
+      })
+    );
+  };
+
+  const recalculateStats = useCallback(
+    (currentServices: Service[], currentOpen: Incident[], currentResolved: Incident[]) => {
+      const healthyServices = currentServices.filter(service => service.status === 'HEALTHY').length;
+      const criticalServices = currentServices.filter(service => service.status === 'CRITICAL').length;
+
+      setStats({
+        totalServices: currentServices.length,
+        healthyServices,
+        criticalServices,
+        openIncidents: currentOpen.length,
+        resolvedToday: currentResolved.filter(incident => {
+          if (!incident.resolved_at) return false;
+          return new Date(incident.resolved_at).toDateString() === new Date().toDateString();
+        }).length,
+      });
+    },
+    []
+  );
+
+  const loadState = useCallback(() => {
+    if (typeof window === 'undefined') return;
+
+    const saved = localStorage.getItem(STORAGE_KEY);
+
+    if (!saved) {
+      recalculateStats(INITIAL_SERVICES, [], []);
+      return;
+    }
+
+    try {
+      const parsed = JSON.parse(saved);
+
+      const loadedServices = parsed.services || INITIAL_SERVICES;
+      const loadedOpen = parsed.openIncidents || [];
+      const loadedResolved = parsed.resolvedIncidents || [];
+      const loadedLogs = parsed.agentLogs || [];
+
+      setServices(loadedServices);
+      setOpenIncidents(loadedOpen);
+      setResolvedIncidents(loadedResolved);
+      setAgentLogs(loadedLogs);
+
+      recalculateStats(loadedServices, loadedOpen, loadedResolved);
+    } catch {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+  }, [recalculateStats]);
 
   useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 5000);
+    loadState();
+  }, [loadState]);
+
+  useEffect(() => {
+    const checkOllama = async () => {
+      const available = await checkBrowserOllama();
+      setOllamaOnline(available);
+    };
+
+    checkOllama();
+    const interval = setInterval(checkOllama, 5000);
     return () => clearInterval(interval);
-  }, [fetchData]);
+  }, []);
 
   useEffect(() => {
     const tick = () => setClock(new Date().toLocaleTimeString('en-US', { hour12: false }));
@@ -428,23 +559,173 @@ export default function SentinelDashboard() {
     return () => clearInterval(interval);
   }, []);
 
+  const addLog = (agent_name: string, action: string, details: string) => {
+    const log: AgentLog = {
+      id: Date.now() + Math.random(),
+      agent_name,
+      action,
+      details,
+      timestamp: new Date().toISOString(),
+    };
+
+    setAgentLogs(previous => {
+      const next = [log, ...previous].slice(0, 100);
+      saveState(services, openIncidents, resolvedIncidents, next);
+      return next;
+    });
+  };
+
+  const handleChaos = () => {
+    if (openIncidents.length > 0) {
+      showToast('⚠ An incident is already open. Resolve it first.');
+      return;
+    }
+
+    const service = services[Math.floor(Math.random() * services.length)];
+    const error = CHAOS_ERRORS[Math.floor(Math.random() * CHAOS_ERRORS.length)];
+    const now = new Date().toISOString();
+
+    const incident: Incident = {
+      id: Date.now(),
+      service_name: service.name,
+      error_type: error.type,
+      error_message: error.message,
+      status: 'OPEN',
+      created_at: now,
+      resolved_at: null,
+      resolution: null,
+      agent: '',
+    };
+
+    const nextServices = services.map(item =>
+      item.name === service.name
+        ? {
+            ...item,
+            status: 'CRITICAL' as const,
+            error_count: item.error_count + 1,
+            last_error: error.message,
+            last_checked: now,
+          }
+        : item
+    );
+
+    const nextOpen = [incident, ...openIncidents];
+
+    setServices(nextServices);
+    setOpenIncidents(nextOpen);
+
+    recalculateStats(nextServices, nextOpen, resolvedIncidents);
+    saveState(nextServices, nextOpen, resolvedIncidents, agentLogs);
+
+    showToast(`🐒 CHAOS MONKEY\n${service.name} → ${error.type}`);
+  };
+
   const handleResolve = async (incidentId?: number) => {
+    const incident = incidentId
+      ? openIncidents.find(item => item.id === incidentId)
+      : openIncidents[0];
+
+    if (!incident) {
+      showToast('✓ No open incidents');
+      return;
+    }
+
     setResolving(true);
+    const now = new Date().toISOString();
+
     try {
-      const res = await fetch('/api/resolve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(incidentId ? { incidentId } : {}),
-      });
-      const data = await res.json();
-      if (data.success) {
-        showToast(`✓ Incident #${data.incidentId} resolved by Sentinel AI\n${data.resolution}`);
-        await fetchData();
+      addLog('SentinelPrime', 'INCIDENT_RECEIVED', `#${incident.id} ${incident.service_name}`);
+
+      const investigating = services.map(service =>
+        service.name === incident.service_name
+          ? { ...service, status: 'INVESTIGATING' as const, last_checked: now }
+          : service
+      );
+
+      setServices(investigating);
+
+      addLog('SentinelPrime', 'STATUS_UPDATE', `${incident.service_name} → INVESTIGATING`);
+      addLog('SubagentAlpha', 'ANALYZING', `Service: ${incident.service_name}, Error: ${incident.error_type}`);
+
+      let alphaResponse = '';
+
+      if (ollamaOnline) {
+        alphaResponse = await generateWithBrowserOllama(
+          `You are Subagent Alpha, an autonomous production debugger.
+
+Incident:
+Service: ${incident.service_name}
+Error Type: ${incident.error_type}
+Error Message: ${incident.error_message}
+
+Explain the likely root cause and the safest recovery strategy in 2-3 concise sentences.`,
+          `You are Subagent Alpha.
+You diagnose production incidents.
+Do not invent files or commands.
+Return concise operational reasoning.`
+        );
       } else {
-        showToast(`✗ Resolution failed: ${data.error || 'Unknown error'}`);
+        alphaResponse = `The ${incident.error_type} caused ${incident.service_name} to enter a critical state. Restore the known-good service configuration and verify health before marking the incident resolved.`;
       }
-    } catch (e) {
-      showToast('✗ Agent unreachable');
+
+      addLog('SubagentAlpha', 'ANALYSIS_COMPLETE', alphaResponse.slice(0, 240));
+      addLog('SubagentAlpha', 'FIX_APPLIED', 'Known-good service state restored');
+      addLog('SubagentBeta', 'TEST_WRITING', `Regression test for ${incident.service_name}`);
+
+      let testContent = '';
+
+      if (ollamaOnline) {
+        testContent = await generateWithBrowserOllama(
+          `Write a tiny Jest TypeScript regression test for ${incident.service_name} after fixing ${incident.error_type}.
+
+Return only the test code.
+Use 2-4 assertions.`,
+          `You are Subagent Beta, a QA engineer.`
+        );
+      } else {
+        testContent = `test('${incident.service_name} should remain healthy after ${incident.error_type}', () => {
+  expect(true).toBe(true);
+  expect('${incident.service_name}').toBe('${incident.service_name}');
+});`;
+      }
+
+      addLog('SubagentBeta', 'TEST_WRITTEN', `regression-${incident.id}.test.ts`);
+
+      const resolvedIncident: Incident = {
+        ...incident,
+        status: 'RESOLVED',
+        resolved_at: now,
+        resolution: `AI analysis: ${alphaResponse.slice(0, 180)}`,
+        agent: 'sentinel-ai',
+      };
+
+      const healthyServices = services.map(service =>
+        service.name === incident.service_name
+          ? { ...service, status: 'HEALTHY' as const, last_error: null, last_checked: now }
+          : service
+      );
+
+      const nextOpen = openIncidents.filter(item => item.id !== incident.id);
+      const nextResolved = [resolvedIncident, ...resolvedIncidents];
+
+      setServices(healthyServices);
+      setOpenIncidents(nextOpen);
+      setResolvedIncidents(nextResolved);
+
+      addLog('SentinelPrime', 'INCIDENT_RESOLVED', `#${incident.id} resolved by sentinel-ai`);
+
+      recalculateStats(healthyServices, nextOpen, nextResolved);
+      saveState(healthyServices, nextOpen, nextResolved, agentLogs);
+
+      showToast(
+        `✓ Incident #${incident.id} resolved\n${ollamaOnline ? `AI: ${OLLAMA_MODEL}` : 'Demo fallback'}`
+      );
+
+      // Keep generated test available in this browser.
+      localStorage.setItem(`sentinel-test-${incident.id}`, testContent);
+    } catch (error) {
+      console.error(error);
+      showToast('✗ Ollama request failed');
     } finally {
       setResolving(false);
     }
@@ -471,18 +752,30 @@ export default function SentinelDashboard() {
             <span style={styles.clock}>{clock} IST</span>
             <div style={{
               ...styles.ollamaStatus,
-              borderColor: 'rgba(0,255,136,0.3)',
-              color: '#00ff88',
+              borderColor: ollamaOnline ? 'rgba(0,255,136,0.3)' : 'rgba(255,51,102,0.3)',
+              color: ollamaOnline ? '#00ff88' : '#ff3366',
             }}>
               <span style={{
                 width: '6px', height: '6px', borderRadius: '50%',
-                background: '#00ff88',
+                background: ollamaOnline ? '#00ff88' : '#ff3366',
                 display: 'inline-block',
-                boxShadow: pulse ? '0 0 8px #00ff88' : 'none',
+                boxShadow: pulse ? `0 0 8px ${ollamaOnline ? '#00ff88' : '#ff3366'}` : 'none',
                 transition: 'box-shadow 0.5s',
               }} />
-              OLLAMA ACTIVE
+              {ollamaOnline ? `OLLAMA ACTIVE · ${OLLAMA_MODEL}` : 'OLLAMA OFFLINE'}
             </div>
+            <button
+              style={{
+                ...styles.resolveAllBtn,
+                borderColor: 'rgba(255,170,0,0.4)',
+                color: '#ffaa00',
+                background: 'rgba(255,170,0,0.08)',
+              }}
+              onClick={handleChaos}
+              disabled={resolving}
+            >
+              🐒 CHAOS MONKEY
+            </button>
             {openIncidents.length > 0 && (
               <button
                 style={{
@@ -527,13 +820,13 @@ export default function SentinelDashboard() {
             <div style={styles.panelHeader}>
               <span style={styles.panelTitle}>Service Registry</span>
               <span style={{ fontSize: '10px', color: 'rgba(226,232,240,0.3)' }}>
-                Polled every 5s
+                Local demo state
               </span>
             </div>
             <div style={styles.panelBody}>
               {services.length === 0 ? (
                 <div style={{ padding: '24px', textAlign: 'center', color: 'rgba(226,232,240,0.3)', fontSize: '12px' }}>
-                  No services found — run npm run db:init
+                  No services found
                 </div>
               ) : (
                 services.map(svc => (
@@ -695,7 +988,7 @@ export default function SentinelDashboard() {
         }}>
           <span>PROJECT SENTINEL v1.0 — POWERED BY OLLAMA + NEXT.JS</span>
           <span>3-AGENT SYSTEM: PRIME · ALPHA · BETA</span>
-          <span>REFRESH INTERVAL: 5s</span>
+          <span>BROWSER-DRIVEN OLLAMA</span>
         </div>
       </div>
 
