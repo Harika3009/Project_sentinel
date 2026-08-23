@@ -576,11 +576,6 @@ export default function SentinelDashboard() {
   };
 
   const handleChaos = () => {
-    if (openIncidents.length > 0) {
-      showToast('⚠ An incident is already open. Resolve it first.');
-      return;
-    }
-
     const service = services[Math.floor(Math.random() * services.length)];
     const error = CHAOS_ERRORS[Math.floor(Math.random() * CHAOS_ERRORS.length)];
     const now = new Date().toISOString();
@@ -620,23 +615,41 @@ export default function SentinelDashboard() {
     showToast(`🐒 CHAOS MONKEY\n${service.name} → ${error.type}`);
   };
 
-  const handleResolve = async (incidentId?: number) => {
-    const incident = incidentId
-      ? openIncidents.find(item => item.id === incidentId)
-      : openIncidents[0];
-
-    if (!incident) {
-      showToast('✓ No open incidents');
-      return;
-    }
-
-    setResolving(true);
+  // Resolves a single incident against an explicit state snapshot and returns
+  // the updated snapshot. Keeping this state-in/state-out (rather than reading
+  // closed-over component state) lets Auto-Resolve chain multiple resolves
+  // back-to-back without racing React's async setState batching.
+  const handleResolveOne = async (
+    incident: Incident,
+    currentServices: Service[],
+    currentOpen: Incident[],
+    currentResolved: Incident[],
+    currentLogs: AgentLog[]
+  ): Promise<{
+    services: Service[];
+    open: Incident[];
+    resolved: Incident[];
+    logs: AgentLog[];
+  }> => {
     const now = new Date().toISOString();
+    let logs = currentLogs;
+
+    const pushLog = (agent_name: string, action: string, details: string) => {
+      const log: AgentLog = {
+        id: Date.now() + Math.random(),
+        agent_name,
+        action,
+        details,
+        timestamp: new Date().toISOString(),
+      };
+      logs = [log, ...logs].slice(0, 100);
+      setAgentLogs(logs);
+    };
 
     try {
-      addLog('SentinelPrime', 'INCIDENT_RECEIVED', `#${incident.id} ${incident.service_name}`);
+      pushLog('SentinelPrime', 'INCIDENT_RECEIVED', `#${incident.id} ${incident.service_name}`);
 
-      const investigating = services.map(service =>
+      const investigating = currentServices.map(service =>
         service.name === incident.service_name
           ? { ...service, status: 'INVESTIGATING' as const, last_checked: now }
           : service
@@ -644,8 +657,8 @@ export default function SentinelDashboard() {
 
       setServices(investigating);
 
-      addLog('SentinelPrime', 'STATUS_UPDATE', `${incident.service_name} → INVESTIGATING`);
-      addLog('SubagentAlpha', 'ANALYZING', `Service: ${incident.service_name}, Error: ${incident.error_type}`);
+      pushLog('SentinelPrime', 'STATUS_UPDATE', `${incident.service_name} → INVESTIGATING`);
+      pushLog('SubagentAlpha', 'ANALYZING', `Service: ${incident.service_name}, Error: ${incident.error_type}`);
 
       let alphaResponse = '';
 
@@ -668,9 +681,9 @@ Return concise operational reasoning.`
         alphaResponse = `The ${incident.error_type} caused ${incident.service_name} to enter a critical state. Restore the known-good service configuration and verify health before marking the incident resolved.`;
       }
 
-      addLog('SubagentAlpha', 'ANALYSIS_COMPLETE', alphaResponse.slice(0, 240));
-      addLog('SubagentAlpha', 'FIX_APPLIED', 'Known-good service state restored');
-      addLog('SubagentBeta', 'TEST_WRITING', `Regression test for ${incident.service_name}`);
+      pushLog('SubagentAlpha', 'ANALYSIS_COMPLETE', alphaResponse.slice(0, 240));
+      pushLog('SubagentAlpha', 'FIX_APPLIED', 'Known-good service state restored');
+      pushLog('SubagentBeta', 'TEST_WRITING', `Regression test for ${incident.service_name}`);
 
       let testContent = '';
 
@@ -689,7 +702,7 @@ Use 2-4 assertions.`,
 });`;
       }
 
-      addLog('SubagentBeta', 'TEST_WRITTEN', `regression-${incident.id}.test.ts`);
+      pushLog('SubagentBeta', 'TEST_WRITTEN', `regression-${incident.id}.test.ts`);
 
       const resolvedIncident: Incident = {
         ...incident,
@@ -699,23 +712,30 @@ Use 2-4 assertions.`,
         agent: 'sentinel-ai',
       };
 
-      const healthyServices = services.map(service =>
+      const nextOpen = currentOpen.filter(item => item.id !== incident.id);
+      const nextResolved = [resolvedIncident, ...currentResolved];
+
+      // Only clear the service back to HEALTHY if no other open incidents
+      // remain against it — Chaos Monkey can stack multiple errors on the
+      // same service, so one FIX shouldn't mask the ones still pending.
+      const stillDownElsewhere = nextOpen.some(item => item.service_name === incident.service_name);
+
+      const healthyServices = investigating.map(service =>
         service.name === incident.service_name
-          ? { ...service, status: 'HEALTHY' as const, last_error: null, last_checked: now }
+          ? stillDownElsewhere
+            ? { ...service, status: 'CRITICAL' as const, last_checked: now }
+            : { ...service, status: 'HEALTHY' as const, last_error: null, last_checked: now }
           : service
       );
-
-      const nextOpen = openIncidents.filter(item => item.id !== incident.id);
-      const nextResolved = [resolvedIncident, ...resolvedIncidents];
 
       setServices(healthyServices);
       setOpenIncidents(nextOpen);
       setResolvedIncidents(nextResolved);
 
-      addLog('SentinelPrime', 'INCIDENT_RESOLVED', `#${incident.id} resolved by sentinel-ai`);
+      pushLog('SentinelPrime', 'INCIDENT_RESOLVED', `#${incident.id} resolved by sentinel-ai`);
 
       recalculateStats(healthyServices, nextOpen, nextResolved);
-      saveState(healthyServices, nextOpen, nextResolved, agentLogs);
+      saveState(healthyServices, nextOpen, nextResolved, logs);
 
       showToast(
         `✓ Incident #${incident.id} resolved\n${ollamaOnline ? `AI: ${OLLAMA_MODEL}` : 'Demo fallback'}`
@@ -723,9 +743,46 @@ Use 2-4 assertions.`,
 
       // Keep generated test available in this browser.
       localStorage.setItem(`sentinel-test-${incident.id}`, testContent);
+
+      return { services: healthyServices, open: nextOpen, resolved: nextResolved, logs };
     } catch (error) {
       console.error(error);
-      showToast('✗ Ollama request failed');
+      showToast(`✗ Failed to resolve #${incident.id}`);
+      return { services: currentServices, open: currentOpen, resolved: currentResolved, logs };
+    }
+  };
+
+  // Resolves one specific incident (FIX button), or every open incident in
+  // sequence (Auto-Resolve All, when no id is passed).
+  const handleResolve = async (incidentId?: number) => {
+    const targets = incidentId
+      ? openIncidents.filter(item => item.id === incidentId)
+      : openIncidents;
+
+    if (targets.length === 0) {
+      showToast('✓ No open incidents');
+      return;
+    }
+
+    setResolving(true);
+
+    let snapshot = {
+      services,
+      open: openIncidents,
+      resolved: resolvedIncidents,
+      logs: agentLogs,
+    };
+
+    try {
+      for (const incident of targets) {
+        snapshot = await handleResolveOne(
+          incident,
+          snapshot.services,
+          snapshot.open,
+          snapshot.resolved,
+          snapshot.logs
+        );
+      }
     } finally {
       setResolving(false);
     }
