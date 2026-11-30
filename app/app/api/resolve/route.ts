@@ -65,7 +65,7 @@ function applyFix(serviceName: string, files: string[], proposed: Record<string,
   try {
     for (const file of files) fs.writeFileSync(path.join(dir, file), proposed[file]);
   } catch (error) {
-    for (const [file, original] of originals) fs.writeFileSync(path.join(dir, file), original);
+    originals.forEach((original, file) => fs.writeFileSync(path.join(dir, file), original));
     throw error;
   }
 }
