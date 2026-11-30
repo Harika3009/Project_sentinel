@@ -7,6 +7,8 @@ import { getOpenIncidents, resolveIncident, addAgentLog, updateServiceStatus } f
 import { generateWithOllama, checkOllamaAvailable } from '@/lib/ollama';
 import fs from 'fs';
 import path from 'path';
+import ts from 'typescript';
+import { OLLAMA_MODEL } from '@/lib/ollama';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,25 +35,46 @@ function appendIncidentHistory(entry: string): void {
   fs.appendFileSync(INCIDENT_HISTORY, line);
 }
 
-function restoreFromBackup(serviceName: string): string[] {
-  const restored: string[] = [];
-  const svcDir = path.join(SERVICES_DIR, serviceName);
-  const backupTargets = [
-    'src/index.ts',
-    'src/helpers.ts',
-    'config.json',
-    'package.json',
-  ];
-  for (const file of backupTargets) {
-    const bakPath = path.join(svcDir, file + '.bak');
-    const origPath = path.join(svcDir, file);
-    if (fs.existsSync(bakPath)) {
-      fs.copyFileSync(bakPath, origPath);
-      fs.unlinkSync(bakPath);
-      restored.push(file);
-    }
+const targets = ['src/index.ts', 'src/helpers.ts', 'config.json', 'package.json'];
+const allowedServices = new Set(['auth-service', 'payment-service', 'notification-service', 'user-service', 'api-gateway']);
+
+function validContent(file: string, content: string): boolean {
+  if (!content.trim() || content.includes('CHAOS_')) return false;
+  if (file.endsWith('.json')) {
+    try { const value = JSON.parse(content); return value !== null && typeof value === 'object' && !Array.isArray(value); }
+    catch { return false; }
   }
-  return restored;
+  const result = ts.transpileModule(content, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+    reportDiagnostics: true, fileName: file,
+  });
+  return !(result.diagnostics || []).some(d => d.category === ts.DiagnosticCategory.Error);
+}
+
+function affectedFiles(serviceName: string): string[] {
+  return targets.filter(file => fs.existsSync(path.join(SERVICES_DIR, serviceName, file + '.bak')));
+}
+
+function applyFix(serviceName: string, files: string[], proposed: Record<string, string>): void {
+  const dir = path.join(SERVICES_DIR, serviceName);
+  if (!files.length || Object.keys(proposed).length !== files.length ||
+      files.some(file => typeof proposed[file] !== 'string' || !validContent(file, proposed[file]))) {
+    throw new Error('Incomplete or invalid repair');
+  }
+  const originals = new Map(files.map(file => [file, fs.readFileSync(path.join(dir, file), 'utf8')]));
+  try {
+    for (const file of files) fs.writeFileSync(path.join(dir, file), proposed[file]);
+  } catch (error) {
+    for (const [file, original] of originals) fs.writeFileSync(path.join(dir, file), original);
+    throw error;
+  }
+}
+
+function restoreFromBackup(serviceName: string): string[] {
+  const files = affectedFiles(serviceName);
+  const proposed = Object.fromEntries(files.map(file => [file, fs.readFileSync(path.join(SERVICES_DIR, serviceName, file + '.bak'), 'utf8')]));
+  applyFix(serviceName, files, proposed);
+  return files;
 }
 
 export async function POST(req: NextRequest) {
@@ -67,8 +90,16 @@ export async function POST(req: NextRequest) {
     }
 
     const targetIncident = incidentId
-      ? incidents.find(i => i.id === incidentId) || incidents[0]
+      ? incidents.find(i => i.id === incidentId)
       : incidents[0];
+
+    if (!targetIncident || !allowedServices.has(targetIncident.service_name)) {
+      return NextResponse.json({ error: 'Unknown incident or service' }, { status: 404 });
+    }
+    const files = affectedFiles(targetIncident.service_name);
+    let fixedFiles: string[] = [];
+    let restoredFiles: string[] = [];
+    let recoveryMethod = 'backup';
 
     // ─── Sentinel Prime logs ─────────────────────────────────────
     addAgentLog('SentinelPrime', 'RESOLUTION_STARTED', `Incident #${targetIncident.id} — ${targetIncident.service_name}`);
@@ -86,33 +117,43 @@ export async function POST(req: NextRequest) {
     // ─── Subagent Alpha: Debugger ─────────────────────────────────
     addAgentLog('SubagentAlpha', 'ANALYZING', `Service: ${targetIncident.service_name}, Error: ${targetIncident.error_type}`);
 
-    if (ollamaAvailable) {
+    if (ollamaAvailable && files.length) {
       try {
-        const alphaPrompt = `You are Subagent Alpha, an autonomous debugger.
-Incident: ${targetIncident.service_name} — ${targetIncident.error_type}
-Error: ${targetIncident.error_message}
-Recent logs: ${logs}
-History: ${history}
-
-In 2-3 sentences: identify root cause and fix strategy.`;
-
-        const alphaResponse = await generateWithOllama(alphaPrompt);
+        const current = Object.fromEntries(files.map(file => [file, fs.readFileSync(path.join(SERVICES_DIR, targetIncident.service_name, file), 'utf8')]));
+        const alphaPrompt = [
+          'You are Subagent Alpha. Repair the simulated fault with minimal changes.',
+          'Return only JSON with root_cause, fix_strategy, confidence, and files (an object mapping each supplied filename to its complete corrected content).',
+          'Preserve existing behavior and dependencies. Do not add unrelated functionality.',
+          JSON.stringify({ incident: targetIncident.error_message, type: targetIncident.error_type, logs, history, files: current }),
+        ].join('\n');
+        const response = await generateWithOllama(alphaPrompt);
+        const parsed = JSON.parse(response.trim().replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/, ''));
+        if (!parsed.files || typeof parsed.files !== 'object' || Array.isArray(parsed.files)) throw new Error('Missing corrected files');
+        if (files.some(file => parsed.files[file] === current[file])) throw new Error('Repair left a target unchanged');
+        applyFix(targetIncident.service_name, files, parsed.files);
+        fixedFiles = files;
+        recoveryMethod = 'ai';
         alphaAnalysis = {
-          root_cause: alphaResponse.slice(0, 300),
-          fix_strategy: 'AI-guided fix via Subagent Alpha',
-          confidence: 'HIGH',
+          root_cause: String(parsed.root_cause || targetIncident.error_type),
+          fix_strategy: String(parsed.fix_strategy || 'Applied AI-generated repair'),
+          confidence: String(parsed.confidence || 'MEDIUM'),
         };
-        addAgentLog('SubagentAlpha', 'ANALYSIS_COMPLETE', alphaResponse.slice(0, 200));
-      } catch {
-        addAgentLog('SubagentAlpha', 'OLLAMA_ERROR', 'Falling back to backup restoration');
+        addAgentLog('SubagentAlpha', 'FIX_APPLIED', 'AI: ' + fixedFiles.join(', '));
+      } catch (error) {
+        addAgentLog('SubagentAlpha', 'AI_FIX_FAILED', String(error).slice(0, 300));
       }
-    } else {
-      addAgentLog('SubagentAlpha', 'OLLAMA_UNAVAILABLE', 'Using backup restoration strategy');
     }
-
-    // Apply fix: restore backups
-    const restoredFiles = restoreFromBackup(targetIncident.service_name);
-    addAgentLog('SubagentAlpha', 'FIX_APPLIED', `Restored: ${restoredFiles.join(', ') || 'none (already clean)'}`);
+    if (recoveryMethod !== 'ai') {
+      try {
+        restoredFiles = restoreFromBackup(targetIncident.service_name);
+        alphaAnalysis.fix_strategy = 'Restored from backup';
+        addAgentLog('SubagentAlpha', 'FIX_APPLIED', 'Backup: ' + restoredFiles.join(', '));
+      } catch (error) {
+        updateServiceStatus(targetIncident.service_name, 'CRITICAL');
+        addAgentLog('SentinelPrime', 'RECOVERY_FAILED', String(error).slice(0, 300));
+        return NextResponse.json({ error: 'No valid repair or backup available; incident remains open' }, { status: 422 });
+      }
+    }
 
     // ─── Subagent Beta: QA ────────────────────────────────────────
     addAgentLog('SubagentBeta', 'TEST_WRITING', `Regression test for ${targetIncident.service_name}`);
@@ -137,8 +178,11 @@ In 2-3 sentences: identify root cause and fix strategy.`;
     addAgentLog('SubagentBeta', 'TEST_WRITTEN', testFile.replace(process.cwd(), ''));
 
     // ─── Resolve ─────────────────────────────────────────────────
-    const resolution = `${alphaAnalysis.fix_strategy} | Confidence: ${alphaAnalysis.confidence} | Files restored: ${restoredFiles.length}`;
-    resolveIncident(targetIncident.id, resolution, 'sentinel-ai');
+    const resolution = `${alphaAnalysis.fix_strategy} | Confidence: ${alphaAnalysis.confidence} | Method: ${recoveryMethod} | Files repaired: ${fixedFiles.length} | Files restored: ${restoredFiles.length}`;
+    resolveIncident(targetIncident.id, resolution, recoveryMethod === 'ai' ? 'sentinel-ai' : 'fallback');
+    for (const file of files) {
+      try { fs.unlinkSync(path.join(SERVICES_DIR, targetIncident.service_name, file + '.bak')); } catch { /* preserve backup if cleanup fails */ }
+    }
     updateServiceStatus(targetIncident.service_name, 'HEALTHY');
 
     appendIncidentHistory(
@@ -152,7 +196,9 @@ In 2-3 sentences: identify root cause and fix strategy.`;
       incidentId: targetIncident.id,
       service: targetIncident.service_name,
       resolution,
-      agentUsed: ollamaAvailable ? 'ollama-' + process.env.OLLAMA_MODEL : 'fallback',
+      agentUsed: recoveryMethod === 'ai' ? 'ollama-' + OLLAMA_MODEL : 'fallback',
+      recoveryMethod,
+      fixedFiles,
       testFile: testFile.replace(process.cwd(), ''),
       restoredFiles,
     });
